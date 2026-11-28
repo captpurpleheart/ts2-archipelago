@@ -110,6 +110,7 @@ class Ts2Context(CommonContext):
         self.shop_hint_rows: set[int] = set()       # rows to hint once their item is what they show
         self.shop_menu = game_state.ShopMenu()
         self.kill_counter = game_state.KillCounter()
+        self.kill_tracker = game_state.KillTracker()         # Charactersanity
         self.shop_state_logged: str = ""
         self.shop_earned: dict[str, int] = {"trophies": 0, "story": 0}   # last read from the profile
         self.resistance_state_logged: str = ""      # last damage resistance hook state logged
@@ -132,6 +133,10 @@ class Ts2Context(CommonContext):
         self.easier_trophies: dict[str, bool] = {}  # from slot_data
         self.easier_logged: dict[str, str] = {}
         self.death_waiting: bool = False             # a received death is waiting for a cutscene to end
+        self.full_ammo_on: bool = False             # Weapons Start with Full Reserve Ammo (slot data)
+        self.full_ammo = game_state.FullAmmo()
+        self.preferences: Optional[dict[str, int]] = None   # the Preferences options (slot data)
+        self.preferences_done: Optional[bool] = None         # set before for this slot (server), None until known
         self.anaconda_checks: int = 0               # Temporal Uplink options (slot data)
         self.retroracer_checks: bool = False
         self.astrolander_checks: int = 0
@@ -246,6 +251,11 @@ class Ts2Context(CommonContext):
             if self.shop_size:
                 Utils.async_start(self.send_msgs([{"cmd": "Get", "keys": [self.shop_kills_key, self.shop_spent_key]}]))
             self.anaconda_checks = int(slot_data.get("anaconda_checks", 0))
+            self.full_ammo_on = bool(slot_data.get("full_ammo_on_pickup", 0))
+            self.preferences = slot_data.get("preferences")       # None: a seed from an older apworld
+            self.preferences_done = None
+            if self.preferences:
+                Utils.async_start(self.send_msgs([{"cmd": "Get", "keys": [self.preferences_key]}]))
             self.buffs_shown = None
             self.retroracer_checks = bool(slot_data.get("retroracer_checks", 0))
             self.astrolander_checks = int(slot_data.get("astrolander_checks", 0))
@@ -285,6 +295,8 @@ class Ts2Context(CommonContext):
                 self.shop_kills = int(keys[self.shop_kills_key] or 0)
             if self.shop_spent_key in keys:
                 self.shop_spent = int(keys[self.shop_spent_key] or 0)
+            if self.preferences_key in keys:
+                self.preferences_done = bool(keys[self.preferences_key])
         super().on_package(cmd, args)
 
     @property
@@ -294,6 +306,10 @@ class Ts2Context(CommonContext):
     @property
     def shop_spent_key(self) -> str:
         return f"ts2_shop_spent_{self.team}_{self.slot}"
+
+    @property
+    def preferences_key(self) -> str:
+        return f"ts2_preferences_set_{self.team}_{self.slot}"
 
     @property
     def traps_key(self) -> str:
@@ -396,19 +412,21 @@ def _game_of(ctx, player: int) -> Optional[str]:
 
 def shop_display_name(name: str) -> str:
     """A TimeSplitters 2 item as the shop shows it, as on the award screen: a mission or story level
-    by its own name, a weapon buff as "<weapon> <buff>" (e.g. "Pistols +25% Reserve Ammo")."""
+    by its own name, a weapon buff from an older seed ("Weapon Buff - Pistols - +25% Reserve Ammo")
+    as buffs are named now ("Pistols +25% Reserve Ammo")."""
     if name in _MISSIONS_BY_ITEM:
         return _MISSIONS_BY_ITEM[name].name
     if name in game_data.STORY_ITEM_NAMES:
         return game_data.STORY_LEVELS[game_data.STORY_ITEM_NAMES.index(name)]
     if name in _CARTRIDGES_BY_ITEM:
         return f"{_CARTRIDGES_BY_ITEM[name]} Cartridge"
-    if name in game_data.WEAPON_BUFF_ITEM_NAMES:
+    if name.startswith("Weapon Buff - ") and name.count(" - ") == 2:
         return name.removeprefix("Weapon Buff - ").replace(" - ", " ")
     return name
 
 
-def _shop_item_text(ctx: Ts2Context, location: int, price: int) -> Optional[str]:
+def _shop_item(ctx: Ts2Context, location: int) -> Optional[tuple[str, str]]:
+    """A location's item as the shop shows it, "<item> (<owner>)", and its kind; None until scouted."""
     info = ctx.locations_info.get(location)
     if info is None:
         return None
@@ -418,38 +436,43 @@ def _shop_item_text(ctx: Ts2Context, location: int, price: int) -> Optional[str]
         name = "Unknown item"
     name = short_item_name(name, _game_of(ctx, info.player))
     owner = "You" if info.player == ctx.slot else ctx.player_names.get(info.player, "Someone")
-    return f"{name} ({owner}) - {price} Points"
+    return f"{name} ({owner})", game_data.shop_kind(info.flags)
 
 
-def shop_rows(ctx: Ts2Context, points: Optional[int]) -> tuple[list, list]:
-    """What each row shows, what buying it switches it to and whether it can be bought now, and
-    the location each row is selling (None when it shows "Purchased")."""
+def shop_restocks(ctx: Ts2Context) -> int:
+    return sum(1 for item in ctx.items_received if item.item == _SHOP_RESTOCK_ID)
+
+
+def shop_rows(ctx: Ts2Context, points: Optional[int]) -> tuple[list[game_state.ShopRow], list]:
+    """What each row shows and what A buys there, and the location each row is selling (None when
+    it shows "Purchased")."""
     size = ctx.shop_size
     total = size // game_data.SHOP_ROWS
-    restocks = sum(1 for item in ctx.items_received if item.item == _SHOP_RESTOCK_ID)
-    batches = min(restocks + 1, total)
+    batches = min(shop_restocks(ctx) + 1, total)
     done = set(ctx.checked_locations) | ctx.shop_bought
     rows, selling = [], []
     for k in range(game_data.SHOP_ROWS):
         def location(batch: int) -> int:
             return game_data.shop_location_id(batch * game_data.SHOP_ROWS + k)
 
-        def price(batch: int) -> int:
-            index = batch * game_data.SHOP_ROWS + k
-            return ctx.shop_prices[index] if index < len(ctx.shop_prices) else 0
-
-        def text(batch: int) -> str:
-            if batch >= batches:
-                return "Purchased"
-            return _shop_item_text(ctx, location(batch), price(batch)) or "Loading..."
-
         c = 0
         while c < total and location(c) in done:
             c += 1
-        can_buy = (c < batches and points is not None and price(c) <= points and ctx.server is not None
-                   and location(c) in ctx.locations_info)
-        rows.append((text(c), text(c + 1), can_buy))
-        selling.append(location(c) if c < batches else None)
+        if c >= batches:
+            rows.append(game_state.ShopRow(game_data.SHOP_PURCHASED_TEXT, game_data.SHOP_PURCHASED_COLOUR,
+                                           game_data.SHOP_NO_PRICE_TEXT, game_data.SHOP_PURCHASED_COLOUR))
+            selling.append(None)
+            continue
+        index = c * game_data.SHOP_ROWS + k
+        price = ctx.shop_prices[index] if index < len(ctx.shop_prices) else 0
+        item = _shop_item(ctx, location(c))
+        if item is None:
+            rows.append(game_state.ShopRow("Loading...", game_data.SHOP_PRICE_COLOUR, "", game_data.SHOP_PRICE_COLOUR))
+        else:
+            can_buy = points is not None and price <= points and ctx.server is not None
+            rows.append(game_state.ShopRow(item[0], game_data.SHOP_KIND_COLOURS[item[1]], f"{price} Points",
+                                           game_data.SHOP_PRICE_COLOUR, location(c) if can_buy else None))
+        selling.append(location(c))
     return rows, selling
 
 
@@ -481,9 +504,11 @@ async def run_shop(ctx: Ts2Context, levels: Optional[dict[str, int]]) -> None:
     if state != "installed":
         return
     points = shop_points(ctx)
-    title = "Archipelago Shop - connecting..." if points is None else f"Archipelago Shop - {points} Points"
+    header = f"Items     ( Restock Items: {shop_restocks(ctx)} )"
+    points_text = "..." if points is None else f"{points} Points"
     rows, selling = shop_rows(ctx, points)
-    ctx.shop_list = (points, [now for now, _after, _can_buy in rows])
+    ctx.shop_list = (points, [row.name if row.price in ("", game_data.SHOP_NO_PRICE_TEXT) else f"{row.name} - {row.price}"
+                              for row in rows])
     # Seeing an item in the shop sends a hint for it: the rows shown when the shop is opened, and a
     # row's next item once buying it brings that up.
     if ctx.server is not None and ctx.shop_hint_rows:
@@ -498,17 +523,14 @@ async def run_shop(ctx: Ts2Context, levels: Optional[dict[str, int]]) -> None:
         if unhinted:
             ctx.shop_hinted.update(unhinted)
             await ctx.send_msgs([{"cmd": "LocationScouts", "locations": unhinted, "create_as_hint": 2}])
-    picks = ctx.shop_menu.update(dolphin, title, rows)
+    bought = ctx.shop_menu.update(dolphin, header, points_text, rows)
     if ctx.shop_menu.just_opened:
         ctx.shop_hint_rows = set(range(game_data.SHOP_ROWS))
-    for k, bought in picks:
-        location = selling[k]
-        if location is None:
+    for k, location in bought:
+        if location in ctx.shop_bought or location in ctx.checked_locations:
             continue
         index = location - game_data.shop_location_id(0)
         price = ctx.shop_prices[index] if index < len(ctx.shop_prices) else 0
-        if not bought:
-            continue
         ctx.shop_bought.add(location)
         ctx.shop_hint_rows.add(k)                  # its next item, if a restock has brought one
         ctx.shop_spent = (ctx.shop_spent or 0) + price
@@ -519,6 +541,22 @@ async def run_shop(ctx: Ts2Context, levels: Optional[dict[str, int]]) -> None:
         await ctx.send_msgs([{"cmd": "Set", "key": ctx.shop_spent_key, "default": 0, "want_reply": False,
                               "operations": [{"operation": "add", "value": price}]},
                              {"cmd": "LocationChecks", "locations": [location]}])
+
+
+async def apply_preferences(ctx: Ts2Context) -> None:
+    """The Preferences options, written into the loaded profile once for this slot. The server
+    remembers that it was done, so changes made in the game afterwards are left alone."""
+    if not ctx.preferences or ctx.preferences_done is not False or ctx.server is None:
+        return
+    prefs = dict(game_data.PREFERENCE_DEFAULTS)
+    prefs.update({key: int(value) for key, value in ctx.preferences.items() if key in prefs})
+    if not game_state.apply_preferences(dolphin, prefs):
+        return                                     # no profile loaded yet
+    ctx.preferences_done = True
+    await ctx.send_msgs([{"cmd": "Set", "key": ctx.preferences_key, "default": 0, "want_reply": False,
+                          "operations": [{"operation": "replace", "value": 1}]}])
+    logger.info("Your Preferences from the options were set in the game. They are only set this once: "
+                "change them in the game's Preferences menu whenever you like.")
 
 
 def frame_hook(ctx: Ts2Context) -> bool:
@@ -859,6 +897,9 @@ async def dolphin_sync_task(ctx: Ts2Context) -> None:
                     ctx.objectives_found |= game_state.found_cartridge_ids(dolphin)
                     ctx.objectives_found |= game_state.uplink_location_ids(
                         dolphin, ctx.anaconda_checks, ctx.retroracer_checks, ctx.astrolander_checks)
+                    # Charactersanity: kills are only seen as they happen, so they are kept like objectives.
+                    for name in ctx.kill_tracker.poll(dolphin):
+                        ctx.objectives_found.add(game_data.KILL_LOCATION_BY_NAME[name])
                 hook_ready = ctx.slot is not None and frame_hook(ctx)
                 ctx.announcer.poll(dolphin, hook_ready)
                 note_received_items(ctx)
@@ -927,6 +968,12 @@ async def dolphin_sync_task(ctx: Ts2Context) -> None:
                                                "one the client recognises (restart the game to reset it): "
                                                + ", ".join(skipped))
                         show_weapon_buffs(ctx, item_list)
+                        await apply_preferences(ctx)
+                        if ctx.full_ammo_on:
+                            try:
+                                ctx.full_ammo.poll(dolphin)
+                            except Exception:          # memory moving while a level loads: try again later
+                                logger.debug(traceback.format_exc())
                         assault = game_state.enforce_training_ground(dolphin, received)
                         if assault != ctx.assault_logged:      # said once, when it changes
                             ctx.assault_logged = assault

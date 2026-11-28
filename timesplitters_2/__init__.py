@@ -1,7 +1,8 @@
 """
 Archipelago world for TimeSplitters 2.
 Locations: Bronze, Silver, Gold and Platinum trophies on the 45 Arcade League missions and 21
-Challenges, story level completions per difficulty and story objectives. Items: the missions, the 10 story
+Challenges, story level completions per difficulty, story objectives and (optionally) Arcade League
+kills of each enemy character (Charactersanity). Items: the missions, the 10 story
 levels, the 126 characters, 9 cheats, 5 Silly Hats, 16 arcade maps, 16 game modes and 26 weapons.
 """
 from typing import Any
@@ -58,6 +59,78 @@ class StartingMissionCount(Range):
     range_start = 1
     range_end = 5
     default = 1
+
+
+class FullAmmoOnPickup(DefaultOnToggle):
+    """
+    Every weapon you get (and every weapon you start a level with) comes with full reserve ammo, as
+    much as your Weapon Buffs let you carry. Its clip is left as the game gives it.
+    """
+    display_name = "Weapons Start with Full Reserve Ammo"
+
+
+class WeaponChange(Choice):
+    """
+    Preferences: when picking up a weapon switches to it. Set in the game for you the first time the
+    client connects to this slot; change it in the game whenever you like after that.
+    """
+    display_name = "Weapon Change"
+    option_always = 0
+    option_never = 1
+    option_best = 2
+    option_if_new = 3
+    option_if_new_and_best = 4
+    default = game_data.PREFERENCE_DEFAULTS["weapon_change"]
+
+
+class AutoAim(DefaultOnToggle):
+    """Preferences: Auto Aim. Set once by the client, like every preference."""
+    display_name = "Auto Aim"
+
+
+class InverseLook(DefaultOnToggle):
+    """Preferences: Inverse Look (on, the game's default: pushing up looks down). Set once by the client."""
+    display_name = "Inverse Look"
+
+
+class AutoLookahead(DefaultOnToggle):
+    """Preferences: Auto Lookahead. Set once by the client."""
+    display_name = "Auto Lookahead"
+
+
+class AimMode(Choice):
+    """Preferences: Aim Mode, Toggle or Hold. Set once by the client."""
+    display_name = "Aim Mode"
+    option_toggle = 0
+    option_hold = 1
+    default = game_data.PREFERENCE_DEFAULTS["aim_mode"]
+
+
+class CrouchMode(Choice):
+    """Preferences: Crouch Mode, Toggle or Hold. Set once by the client."""
+    display_name = "Crouch Mode"
+    option_toggle = 0
+    option_hold = 1
+    default = game_data.PREFERENCE_DEFAULTS["crouch_mode"]
+
+
+class Rumble(DefaultOnToggle):
+    """Preferences: Rumble. Set once by the client."""
+    display_name = "Rumble"
+
+
+class RumbleMode(Choice):
+    """Preferences: Rumble Mode (with Rumble on). Set once by the client."""
+    display_name = "Rumble Mode"
+    option_fire = 0
+    option_hit = 1
+    option_fire_and_hit = 2
+    default = game_data.PREFERENCE_DEFAULTS["rumble_mode"]
+
+
+PREFERENCE_OPTIONS = {"weapon_change": WeaponChange, "auto_aim": AutoAim, "inverse_look": InverseLook,
+                      "auto_lookahead": AutoLookahead, "aim_mode": AimMode, "crouch_mode": CrouchMode,
+                      "rumble": Rumble, "rumble_mode": RumbleMode}
 
 
 class StoryMode(Choice):
@@ -210,6 +283,16 @@ class EasierTopShot(DefaultOnToggle):
     """Easier Platinum time for Top Shot: come 1st within 2:00 (normally 1:10). Silver 4:00 and Gold
     3:00 stay the same."""
     display_name = "Easier Top Shot"
+
+
+class Charactersanity(Toggle):
+    """
+    Adds a "Kill X" location for each of the 70 characters that are enemies in Arcade League
+    missions, such as "Kill Monkey" and "Kill Jimmy Needles". Only kills in Arcade League missions
+    count (not Story, Challenges or Arcade Custom games), and only of enemies: a teammate doesn't
+    count. Each is in logic once a mission where that character is an enemy has been received.
+    """
+    display_name = "Charactersanity"
 
 
 class ArcadeGroupMilestones(DefaultOnToggle):
@@ -401,6 +484,7 @@ class Ts2Options(PerGameCommonOptions):
     goal: Goal
     death_link: Ts2DeathLink
     death_link_amnesty: DeathLinkAmnesty
+    full_ammo_on_pickup: FullAmmoOnPickup
     story_levels_required: StoryLevelsRequired
     trophies_required: TrophiesRequired
     trophies_required_grade: TrophiesRequiredGrade
@@ -412,6 +496,7 @@ class Ts2Options(PerGameCommonOptions):
     exclude_all_platinum: ExcludeAllPlatinum
     exclude_platinum_trophies: ExcludePlatinumTrophies
     easier_top_shot: EasierTopShot
+    charactersanity: Charactersanity
     arcade_group_milestones: ArcadeGroupMilestones
     challenge_group_milestones: ChallengeGroupMilestones
     league_milestones: LeagueMilestones
@@ -429,6 +514,14 @@ class Ts2Options(PerGameCommonOptions):
     anaconda_checks: AnacondaChecks
     retroracer_checks: RetroRacerChecks
     astrolander_checks: AstroLanderChecks
+    weapon_change: WeaponChange
+    auto_aim: AutoAim
+    inverse_look: InverseLook
+    auto_lookahead: AutoLookahead
+    aim_mode: AimMode
+    crouch_mode: CrouchMode
+    rumble: Rumble
+    rumble_mode: RumbleMode
 
 
 class Ts2WebWorld(WebWorld):
@@ -444,19 +537,20 @@ class Ts2WebWorld(WebWorld):
     ]
     option_groups = [
         OptionGroup("Game Options", [StartingItem, StartingMissionCount, StoryMode, Goal, Ts2DeathLink,
-                                     DeathLinkAmnesty]),
+                                     DeathLinkAmnesty, FullAmmoOnPickup]),
         OptionGroup("Goal Options - 2401 Space Station", [StoryLevelsRequired, TrophiesRequired,
                                                           TrophiesRequiredGrade]),
         OptionGroup("Goal Options - Trophy Hunt", [TrophyHuntSetting, TrophyGrade, ExcludeStoryMode]),
         OptionGroup("Difficulty Settings", [ExcludeHardStory, SkipEasyObjectives, ExcludeAllPlatinum, ExcludePlatinumTrophies,
                                             EasierTopShot]),
-        OptionGroup("Milestone Locations", [ArcadeGroupMilestones, ChallengeGroupMilestones, LeagueMilestones,
+        OptionGroup("Extra Locations", [Charactersanity, ArcadeGroupMilestones, ChallengeGroupMilestones, LeagueMilestones,
                                             AllChallengesMilestone]),
         OptionGroup("Temporal Uplink Settings", [AnacondaChecks, RetroRacerChecks, AstroLanderChecks]),
         OptionGroup("Bonus Items", [BeheadMultiplier, EarlyBeheadMultiplier, StartingArmour,
                                     IncludeWeaponBuffs, IncludeDamageResistances]),
         OptionGroup("Archipelago Shop", [IncludeArchipelagoShop, ShopLocations, ShopHints]),
         OptionGroup("Traps", [IncludeCheatTraps, CheatTrapDuration]),
+        OptionGroup("Preferences", list(PREFERENCE_OPTIONS.values())),
     ]
 
 
@@ -491,6 +585,10 @@ class Ts2World(World):
         "Trophy Points": set(game_data.TROPHY_FILLER_ITEM_NAMES),
         "Traps": set(game_data.TRAP_ITEM_NAMES),
         "Bonus Items": set(game_data.MULTIPLIER_ITEM_NAMES) | {game_data.STARTING_ARMOUR_ITEM_NAME},
+    }
+
+    location_name_groups = {
+        "Charactersanity": {game_data.kill_location_name(name) for name, _id, _missions in game_data.CHARACTERSANITY},
     }
 
     # Universal Tracker: it can rebuild this world from slot data alone (see interpret_slot_data).
@@ -556,6 +654,7 @@ class Ts2World(World):
             for option in ("arcade_group_milestones", "challenge_group_milestones", "league_milestones",
                            "all_challenges_milestone"):
                 getattr(self.options, option).value = passthrough.get(option, 1)
+            self.options.charactersanity.value = passthrough.get("charactersanity", 0)
             self.options.story_levels_required.value = passthrough["story_levels_required"]
             self.options.exclude_hard_story.value = passthrough["exclude_hard_story"]
             self.options.skip_easy_objectives.value = passthrough.get("skip_easy_objectives", 0)
@@ -580,6 +679,7 @@ class Ts2World(World):
             self.options.anaconda_checks.value = passthrough.get("anaconda_checks", 0)
             self.options.retroracer_checks.value = passthrough.get("retroracer_checks", 0)
             self.options.astrolander_checks.value = passthrough.get("astrolander_checks", 0)
+            self.options.full_ammo_on_pickup.value = passthrough.get("full_ammo_on_pickup", 0)
         else:
             self.starting_missions = self.choose_starting_missions()
             if self.progressive and self.starting_missions[0] in game_data.STORY_ITEM_NAMES:
@@ -673,6 +773,16 @@ class Ts2World(World):
             menu.add_locations({name: location_id}, Ts2Location)
             needed = tuple(m.item_name for m in missions)
             set_rule(self.get_location(name), lambda state, needed=needed: state.has_all(needed, self.player))
+
+        # Charactersanity: a kill is in logic once a mission with that character as an enemy is received.
+        if self.options.charactersanity:
+            by_name = {m.name: m for m in game_data.MISSIONS if m.prefix in ("AL", "HL", "EL")}
+            for name, location_id, mission_names in game_data.CHARACTERSANITY:
+                location_name = game_data.kill_location_name(name)
+                menu.add_locations({location_name: location_id}, Ts2Location)
+                needed = tuple(by_name[n].item_name for n in mission_names)
+                set_rule(self.get_location(location_name),
+                         lambda state, needed=needed: state.has_any(needed, self.player))
 
         hard = len(game_data.STORY_DIFFICULTIES) - 1
         for level in range(len(game_data.STORY_LEVELS)):
@@ -896,6 +1006,7 @@ class Ts2World(World):
             "starting_weapon": self.starting_weapon,
             "goal": int(self.options.goal.value),
             "story_mode": int(self.options.story_mode.value),
+            "charactersanity": int(bool(self.options.charactersanity)),
             "arcade_group_milestones": int(bool(self.options.arcade_group_milestones)),
             "challenge_group_milestones": int(bool(self.options.challenge_group_milestones)),
             "league_milestones": int(bool(self.options.league_milestones)),
@@ -922,6 +1033,8 @@ class Ts2World(World):
             "anaconda_checks": int(self.options.anaconda_checks.value),
             "retroracer_checks": int(bool(self.options.retroracer_checks)),
             "astrolander_checks": int(self.options.astrolander_checks.value),
+            "full_ammo_on_pickup": int(bool(self.options.full_ammo_on_pickup)),
+            "preferences": {key: int(getattr(self.options, key).value) for key in PREFERENCE_OPTIONS},
         }
 
     @staticmethod
