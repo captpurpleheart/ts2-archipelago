@@ -32,19 +32,25 @@ https://discord.gg/M9cbCqc8sF
   the leftover locations.
 * **Locations:** Bronze/Silver/Gold/Platinum trophies on every mission, story level completions per
   difficulty, 69 story objectives, the Temporal Uplink cartridges, optional Anaconda, RetroRacer and
-  AstroLander checks, optional group/league/all-Challenges milestones, and 13-65 Archipelago Shop
-  locations.
+  AstroLander checks, optional Charactersanity (a check for killing each of the 70 characters that
+  are enemies in Arcade League missions), optional group/league/all-Challenges milestones, and 13-65
+  Archipelago Shop locations.
 * **Goals:** complete 2401 Space Station (optionally needing a number of story levels and trophies
   first), or a Trophy Hunt: a chosen grade of trophy on every Arcade League mission, every Challenge,
   or all 66.
 * **Archipelago Shop:** Options > View Cutscenes becomes a shop ("Options & Shop" > "Archipelago
   Shop") where you buy items with points earned from kills, trophies, story levels and Trophy
-  items. Progressive Shop Restocks bring in more items.
+  items. Progressive Shop Restocks bring in more items. Items show in their Archipelago item type's
+  colour, with their prices on the right and your points in a header.
 * **Award screen and announcements:** Archipelago items appear on the after-mission award screen,
   and items sent and received are announced in game.
 * **Cheat traps (optional):** Big Heads, Small Heads, Fat Characters and other cheats switched on
   for a while during play.
 * **Easier Top Shot:** a 2:00 Platinum time instead of 1:10 (on by default).
+* **Weapons Start with Full Reserve Ammo:** every weapon you start with or pick up comes with full
+  reserve ammo (on by default).
+* **Preferences:** set the game's control preferences (Auto Aim, Inverse Look, Auto Lookahead and
+  more) in your YAML; the client applies them once.
 * **Death Link:** failing a mission sends a death (in Arcade League, after a chosen number of
   deaths); a death received kills you (in Story, it fails the level).
 * **Universal Tracker** is supported when installed (optional).

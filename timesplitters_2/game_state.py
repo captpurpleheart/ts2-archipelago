@@ -7,12 +7,17 @@ dolphin_memory_engine module. Keeping Dolphin out of this file means the logic c
 without Dolphin running.
 """
 import struct
+from typing import NamedTuple, Optional
 
 from . import game_data
 
 
 def _read_word(mem, address: int) -> int:
     return struct.unpack(">I", mem.read_bytes(address, 4))[0]
+
+
+def _read_half(mem, address: int) -> int:
+    return struct.unpack(">H", mem.read_bytes(address, 2))[0]
 
 
 def _set_word(mem, address: int, value: int) -> None:
@@ -763,8 +768,8 @@ def current_mission(mem):
     if _read_word(mem, game_data.SETUP_IN_LEVEL) == 0:
         return None
     story = _read_word(mem, game_data.SETUP_STORY_LEVEL)
-    if 1 <= story <= len(game_data.STORY_LEVELS):
-        return ("story", story - 1)
+    if game_data.setup_story_level(story) is not None:
+        return ("story", game_data.setup_story_level(story))
     if 1 <= story <= game_data.SETUP_STORY_LEVEL_MAX:
         return None
     mission = game_data.MISSION_BY_NUMBER.get(_read_word(mem, game_data.SETUP_MISSION_NUMBER))
@@ -1217,51 +1222,92 @@ class KillCounter:
         return new
 
 
+class KillTracker:
+    """Charactersanity: the enemies player 1 kills in Arcade League missions. Slot k of the match
+    is cast entry k (see game_data); when player 1's kill count goes up, the victim is the slot
+    whose death count went up with it."""
+
+    def __init__(self) -> None:
+        self.mission: int | None = None
+        self.kills = 0.0
+        self.deaths: list[float] = []
+
+    def poll(self, mem) -> set[str]:
+        """Names of the enemies killed since the last call."""
+        mission = None
+        if (_read_word(mem, game_data.SETUP_IN_LEVEL) != 0 and _read_word(mem, game_data.SETUP_STORY_LEVEL) == 0
+                and _read_word(mem, game_data.LEVEL_STATE) == game_data.LEVEL_STATE_PLAYING):
+            mission = _read_word(mem, game_data.SETUP_MISSION_NUMBER)
+        cast = game_data.MISSION_CASTS.get(mission) if mission is not None else None
+        slots = min(game_data.MATCH_SLOT_MAX, _read_word(mem, game_data.MATCH_PLAYER_COUNT)
+                    + _read_word(mem, game_data.MATCH_BOT_COUNT)) if cast else 0
+        if not cast or slots < 2:
+            self.mission, self.deaths = None, []
+            return set()
+        count = min(slots, len(cast))
+        data = mem.read_bytes(game_data.MATCH_STATS, game_data.MATCH_STATS_STRIDE * (count - 1) + 8)
+        kills = struct.unpack_from(">f", data, 0)[0]
+        deaths = [struct.unpack_from(">f", data, game_data.MATCH_STATS_STRIDE * k + 4)[0] for k in range(count)]
+        if not all(value == value and 0 <= value < 100_000 for value in [kills] + deaths):
+            return set()
+        baseline = (mission != self.mission or len(deaths) != len(self.deaths) or kills < self.kills
+                    or any(new < old for new, old in zip(deaths, self.deaths)))
+        new_kills = 0 if baseline else int(kills - self.kills)
+        died = [] if baseline else [k for k in range(1, count) if deaths[k] > self.deaths[k]]
+        self.mission, self.kills, self.deaths = mission, kills, deaths
+        # Credit only when it is clear: no more deaths than the kills just made.
+        if new_kills <= 0 or not died or len(died) > new_kills:
+            return set()
+        you = cast[0][1]
+        return {game_data.CAST_CHARACTER_NAMES[cast[k][0]] for k in died
+                if cast[k][1] == 0 or you == 0 or cast[k][1] != you}
+
+
 def _shop_text(text: str, size: int) -> bytes:
-    """Plain ASCII that fits; a text ending in " - N Points" keeps that ending, the name is cut."""
+    """Plain ASCII that fits (a long name is cut short with "...")."""
     clean = "".join(c if " " <= c <= "~" else "?" for c in text)
     if len(clean) > size - 1:
-        cut = clean.rfind(" - ")
-        tail = clean[cut:] if cut > 0 and clean.endswith(" Points") else ""
-        clean = clean[:size - 1 - len(tail) - 3].rstrip() + "..." + tail
+        clean = clean[:size - 4].rstrip() + "..."
     return clean.encode("ascii") + b"\0"
+
+
+class ShopRow(NamedTuple):
+    """One row as the client wants it shown: its item text and colour (RGB), its price text and
+    colour, and what A buys there now (a location ID, or None when A does nothing)."""
+    name: str
+    name_colour: int
+    price: str
+    price_colour: int
+    offer: Optional[int] = None
 
 
 class ShopMenu:
     """
-    The View Cutscenes menu as the shop (see game_data). The client says what each row should
-    show and what buying it would switch it to (rows()); this keeps the game's memory in step
-    and reports rows bought with A (poll()).
+    The View Cutscenes menu as the shop (see game_data). The client says what each row shows and
+    what A buys there (update()); this keeps the game's memory in step and reports what was bought.
 
-    Each row has two text buffers: `live` is the one the menu is showing (and the next opening
-    will show), the other holds the text A switches the row to. A row whose text has to change
-    while it is on screen gets the new text in its other buffer, which becomes the live one; the
-    menu shows it from its next opening, and until then A does nothing on that row ("waiting").
+    Our draw routine reads each row's record every frame, so a row can change at any time. A on a
+    row the client has offered clears its AFFORD word, sets its PICKED word and shows it as
+    purchased; the client then works out what the row shows next.
     """
 
     def __init__(self) -> None:
         self.installed = False
-        self.live = [2 * k for k in range(game_data.SHOP_ROWS)]
-        self.live_text: list[str | None] = [None] * game_data.SHOP_ROWS
-        self.other_text: list[str | None] = [None] * game_data.SHOP_ROWS
-        self.waiting = [False] * game_data.SHOP_ROWS
         self.opened: int | None = None
         self.written: dict[int, bytes] = {}
-        self.saved_entries: dict[int, int] = {}
+        self.offer: list[Optional[int]] = [None] * game_data.SHOP_ROWS
         self.just_opened = False          # the menu was opened (built) since the last update()
 
     # -- memory --
-    def _write_text(self, mem, n: int, text: str) -> None:
-        data = _shop_text(text, game_data.shop_text_size(n))
-        if self.written.get(n) != data:
-            mem.write_bytes(game_data.shop_text_address(n), data)
-            self.written[n] = data
+    def _write_text(self, mem, address: int, text: str, size: int) -> None:
+        data = _shop_text(text, size)
+        if self.written.get(address) != data:
+            mem.write_bytes(address, data)
+            self.written[address] = data
 
     @staticmethod
     def _ours(mem) -> bool:
-        return (_words(mem, game_data.SHOP_WRAPPER, len(game_data.SHOP_WRAPPER_CODE)) == game_data.SHOP_WRAPPER_CODE
-                and _words(mem, game_data.SHOP_CALLBACK, len(game_data.SHOP_CALLBACK_CODE))
-                == game_data.SHOP_CALLBACK_CODE)
+        return all(_words(mem, address, len(code)) == code for address, code in game_data.SHOP_CODE)
 
     def install(self, mem) -> str:
         """'installed', 'waiting' (the game's text is not loaded yet), 'busy' or 'unknown'."""
@@ -1284,40 +1330,40 @@ class ShopMenu:
             if any(mem.read_bytes(game_data.SHOP_WRAPPER, game_data.SHOP_AREA_END - game_data.SHOP_WRAPPER)):
                 return "busy"
         self.__init__()                                    # a fresh start (e.g. the game was restarted)
-        for address, code in ((game_data.SHOP_WRAPPER, game_data.SHOP_WRAPPER_CODE),
-                              (game_data.SHOP_CALLBACK, game_data.SHOP_CALLBACK_CODE)):
-            for k, value in enumerate(code):
-                mem.write_word(address + 4 * k, value)
-        mem.write_word(game_data.SHOP_PICK, 0)
+        # Nothing on offer and no rows (the menu could be open, from before the client started).
         for k in range(game_data.SHOP_ROWS):
             mem.write_word(game_data.SHOP_AFFORD + 4 * k, 0)
-            self._write_text(mem, self.live[k], "")
-            mem.write_word(game_data.SHOP_SLOTS + 4 * k, game_data.shop_text_address(self.live[k]))
-            mem.write_word(game_data.SHOP_NEXT_TEXT + 4 * k, game_data.shop_text_address(self.live[k] ^ 1))
-        self._write_text(mem, game_data.SHOP_TITLE, "Archipelago Shop")
-        self._write_text(mem, game_data.SHOP_MENU, game_data.SHOP_NEW_TEXT["menu"])
-        self._write_text(mem, game_data.SHOP_OPTIONS, game_data.SHOP_NEW_TEXT["options"])
-        for k, n in enumerate((game_data.SHOP_TITLE, game_data.SHOP_MENU, game_data.SHOP_OPTIONS)):
-            mem.write_word(game_data.SHOP_SLOTS + 4 * (game_data.SHOP_ROWS + k), game_data.shop_text_address(n))
+            mem.write_word(game_data.SHOP_PICKED + 4 * k, 0)
+        mem.write_bytes(game_data.SHOP_RECORDS, bytes(16 * (game_data.SHOP_ROWS + 1)))
+        for address, code in game_data.SHOP_CODE:
+            for k, value in enumerate(code):
+                mem.write_word(address + 4 * k, value)
+        mem.write_word(game_data.SHOP_EMPTY, 0)
+        self._write_text(mem, game_data.SHOP_PURCHASED, game_data.SHOP_PURCHASED_TEXT, 12)
+        self._write_text(mem, game_data.SHOP_DASH, game_data.SHOP_NO_PRICE_TEXT, 4)
+        self._write_text(mem, game_data.SHOP_HEADER_TEXT, "Items", game_data.SHOP_HEADER_SIZE)
+        self._write_text(mem, game_data.SHOP_POINTS_TEXT, "", game_data.SHOP_POINTS_SIZE)
+        for key, address in self._name_texts():
+            self._write_text(mem, address, game_data.SHOP_NEW_TEXT[key], game_data.SHOP_TEXT_SIZE)
         for address, _game, value in game_data.SHOP_CODE_CHANGES:
             mem.write_word(address, value)
-        for k in range(game_data.SHOP_ROWS):
-            mem.write_word(game_data.SHOP_CUTSCENE_TABLE + 16 * k + 12,
-                           game_data.award_text_id(table, game_data.SHOP_SLOTS + 4 * k))
         self._keep_names(mem, table)
         self.opened = _read_word(mem, game_data.SHOP_OPENED)
         mem.write_word(game_data.SHOP_MENU_POINTER, game_data.SHOP_WRAPPER)
         self.installed = True
         return "installed"
 
+    @staticmethod
+    def _name_texts() -> tuple[tuple[str, int], ...]:
+        return (("title", game_data.SHOP_TITLE_TEXT), ("menu", game_data.SHOP_MENU_TEXT),
+                ("options", game_data.SHOP_OPTIONS_TEXT))
+
     def _keep_names(self, mem, table: int) -> None:
         """Point the title, "View Cutscenes" and "Options" at our texts (again if the game reloaded
         its text). Only an entry still holding the game's own text is changed."""
-        for n, key in ((game_data.SHOP_TITLE, "title"), (game_data.SHOP_MENU, "menu"),
-                       (game_data.SHOP_OPTIONS, "options")):
+        for key, ours in self._name_texts():
             entry = table + 4 * game_data.SHOP_TEXT_IDS[key]
             now = _read_word(mem, entry)
-            ours = game_data.shop_text_address(n)
             if now == ours or not 0x80000000 <= now < 0x81800000:
                 continue
             original = game_data.SHOP_ORIGINAL_TEXT[key].encode("ascii") + b"\0"
@@ -1325,53 +1371,53 @@ class ShopMenu:
                 mem.write_word(entry, ours)
 
     # -- rows --
-    def update(self, mem, title: str, rows: list[tuple[str, str, bool]]) -> list[tuple[int, bool]]:
+    def update(self, mem, header: str, points: str, rows: list[ShopRow]) -> list[tuple[int, int]]:
         """
-        title: the menu's title. rows: for each row, (what it shows now, what buying it switches it
-        to, whether A may buy it now). Returns the A presses since the last call as (row, bought).
+        header: the header's left text; points: its right text. rows: the 13 rows.
+        Returns what A bought since the last call, as (row, the location offered there).
         """
         if not self.installed:
             return []
         opened = _read_word(mem, game_data.SHOP_OPENED)
         self.just_opened = opened != self.opened
-        if self.just_opened:                               # rebuilt from the live buffers
-            self.opened = opened
-            self.waiting = [False] * game_data.SHOP_ROWS
-        picks = []
-        picked = _read_word(mem, game_data.SHOP_PICK)
-        if picked:
-            mem.write_word(game_data.SHOP_PICK, 0)
-            k = (picked & 0xFF) - 1
-            if 0 <= k < game_data.SHOP_ROWS:
-                bought = not picked & 0x100
-                if bought:                                 # the game switched the row to its other buffer
-                    self.live[k] ^= 1
-                    self.live_text[k], self.other_text[k] = self.other_text[k], None
-                picks.append((k, bought))
-        self._write_text(mem, game_data.SHOP_TITLE, title)
-        just_bought = {k for k, bought in picks if bought}
-        for k, (now, after, can_buy) in enumerate(rows):
+        self.opened = opened
+        bought, just_bought = [], set()
+        for k, picked in enumerate(_words(mem, game_data.SHOP_PICKED, game_data.SHOP_ROWS)):
+            if picked:
+                mem.write_word(game_data.SHOP_PICKED + 4 * k, 0)
+                just_bought.add(k)
+                if self.offer[k] is not None:
+                    bought.append((k, self.offer[k]))
+                self.offer[k] = None
+        self._write_text(mem, game_data.SHOP_HEADER_TEXT, header, game_data.SHOP_HEADER_SIZE)
+        self._write_text(mem, game_data.SHOP_POINTS_TEXT, points, game_data.SHOP_POINTS_SIZE)
+        records = _words(mem, game_data.SHOP_RECORDS, 4 * (game_data.SHOP_ROWS + 1))
+        header_record = (0, 0, game_data.SHOP_POINTS_TEXT, game_data.SHOP_POINTS_COLOUR << 8)
+        self._write_record(mem, game_data.SHOP_HEADER_ROW, records, header_record)
+        for k, row in enumerate(rows):
             if k in just_bought:                           # the rows given were worked out before it
-                mem.write_word(game_data.SHOP_SLOTS + 4 * k, game_data.shop_text_address(self.live[k]))
                 continue
-            if now != self.live_text[k]:
-                # It has to change on screen: from the next opening, and no buying until then.
-                was_shown = self.live_text[k] is not None
-                self.live[k] ^= 1
-                self._write_text(mem, self.live[k], now)
-                self.live_text[k], self.other_text[k] = now, None
-                mem.write_word(game_data.SHOP_SLOTS + 4 * k, game_data.shop_text_address(self.live[k]))
-                if was_shown:
-                    self.waiting[k] = True
-            other = self.live[k] ^ 1
-            if not self.waiting[k] and self.other_text[k] != after:
-                self._write_text(mem, other, after)
-                self.other_text[k] = after
-                mem.write_word(game_data.SHOP_NEXT_TEXT + 4 * k, game_data.shop_text_address(other))
-            ok = int(can_buy and not self.waiting[k] and self.other_text[k] == after)
-            if _read_word(mem, game_data.SHOP_AFFORD + 4 * k) != ok:
-                mem.write_word(game_data.SHOP_AFFORD + 4 * k, ok)
-        return picks
+            if row.offer != self.offer[k]:
+                # Nothing on offer while the row changes; A pressed just before that is seen next time.
+                mem.write_word(game_data.SHOP_AFFORD + 4 * k, 0)
+                if _read_word(mem, game_data.SHOP_PICKED + 4 * k):
+                    continue
+            name = game_data.SHOP_NAMES + game_data.SHOP_NAME_SIZE * k
+            price = game_data.SHOP_PRICE_TEXTS + game_data.SHOP_PRICE_SIZE * k
+            self._write_text(mem, name, row.name, game_data.SHOP_NAME_SIZE)
+            self._write_text(mem, price, row.price, game_data.SHOP_PRICE_SIZE)
+            self._write_record(mem, k, records, (name if row.name else 0, row.name_colour << 8,
+                                                 price if row.price else 0, row.price_colour << 8))
+            if row.offer != self.offer[k]:
+                self.offer[k] = row.offer
+                if row.offer is not None:
+                    mem.write_word(game_data.SHOP_AFFORD + 4 * k, 1)
+        return bought
+
+    @staticmethod
+    def _write_record(mem, k: int, records: tuple[int, ...], record: tuple[int, int, int, int]) -> None:
+        if records[4 * k:4 * k + 4] != record:
+            mem.write_bytes(game_data.SHOP_RECORDS + 16 * k, b"".join(w.to_bytes(4, "big") for w in record))
 
 
 def hide_shop_awards(mem, item_names: set[str]) -> None:
@@ -1380,3 +1426,80 @@ def hide_shop_awards(mem, item_names: set[str]) -> None:
     for name in item_names:
         for address in game_data.NATIVE_AWARD_SLOTS.get(name, ()):
             _set_word(mem, address, 1)
+
+
+# ---- Preferences ----
+
+def preferences_address(mem) -> int | None:
+    """Player 1's loaded profile's preferences, or None while no profile is loaded and set up."""
+    slot = _read_word(mem, game_data.PROFILE_SLOT_TABLE)
+    profiles = _read_word(mem, game_data.PROFILES_POINTER)
+    if not 0 <= slot < game_data.PROFILE_SLOT_COUNT or not 0x80000000 <= profiles < 0x81800000:
+        return None
+    profile = profiles + game_data.PROFILE_SIZE * slot
+    if _read_word(mem, game_data.PROFILE_POINTER) != profile + game_data.PROFILE_SAVE_DATA_OFFSET:
+        return None
+    if _read_half(mem, profile + game_data.PREFERENCES_OFFSET) == 0:      # not set up yet
+        return None
+    return profile
+
+
+def apply_preferences(mem, prefs: dict[str, int]) -> bool:
+    """Write the chosen preferences into the loaded profile; False while there is none."""
+    profile = preferences_address(mem)
+    if profile is None:
+        return False
+    address = profile + game_data.PREFERENCES_FLAGS_OFFSET
+    flags = _read_half(mem, address) & ~game_data.PREF_FLAGS_MASK | game_data.preference_flags(prefs)
+    mem.write_bytes(address, flags.to_bytes(2, "big"))
+    mem.write_word(profile + game_data.PREFERENCES_WEAPON_CHANGE_OFFSET, prefs["weapon_change"])
+    return True
+
+
+# ---- Weapons Start with Full Reserve Ammo ----
+
+def player_character(mem) -> int | None:
+    if _read_word(mem, game_data.SETUP_IN_LEVEL) == 0:
+        return None
+    character = _read_word(mem, game_data.PLAYER_LIST)
+    return character if 0x80000000 <= character < 0x81800000 - 0x2000 else None
+
+
+def fill_weapon(mem, character: int, entry: int) -> None:
+    """As much reserve ammo as fits beside what is already in the clip(s); the clip is left alone."""
+    kind = game_data.WEAPON_AMMO[entry]
+    if not kind:
+        return
+    most = _read_word(mem, game_data.AMMO_TABLE + game_data.AMMO_STRIDE * kind)
+    if not 0 < most < 100000:
+        return
+    loaded = sum(_read_word(mem, character + hand + game_data.HAND_CLIP_OFFSET + 4 * kind)
+                 for hand in game_data.PLAYER_HANDS)
+    if loaded > 100000:
+        return
+    reserve = character + game_data.PLAYER_RESERVE_AMMO + 4 * kind
+    if _read_word(mem, reserve) < most - loaded:
+        _set_word(mem, reserve, most - loaded)
+
+
+class FullAmmo:
+    """Every weapon you get (including the ones you start a level with) comes with full reserve ammo."""
+
+    def __init__(self):
+        self.character = None
+        self.flags: tuple[int, ...] = ()
+
+    def poll(self, mem) -> None:
+        character = player_character(mem)
+        if character is None:
+            self.character = None
+            return
+        flags = _words(mem, character + game_data.PLAYER_WEAPON_FLAGS, game_data.WEAPON_ENTRY_COUNT)
+        if character != self.character:
+            self.character, previous = character, (0,) * len(flags)
+        else:
+            previous = self.flags
+        self.flags = flags
+        for entry in range(1, game_data.WEAPON_ENTRY_COUNT):
+            if flags[entry] and not previous[entry]:
+                fill_weapon(mem, character, entry)
